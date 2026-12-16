@@ -235,6 +235,7 @@ const (
 	pmrIgnoreEmptyQueueFilter
 	pmrAllowSendFromRouteToRoute
 	pmrMsgImportedFromService
+	pmrQueueReselect
 )
 
 type WriteTimeoutPolicy uint8
@@ -3618,6 +3619,9 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 		updateRoute = !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
 	}
 	sub.close()
+	for _, nsub := range shadowSubs {
+		nsub.close()
+	}
 	c.mu.Unlock()
 
 	// Process shadow subs if we have them.
@@ -5553,9 +5557,13 @@ func filterRouteTargetDeny(subject []byte, rt *routeTarget) bool {
 func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver, subject, reply []byte, flags int) (bool, [][]byte) {
 	// For sending messages across routes and leafnodes.
 	// Reset if we have one since we reuse this data structure.
-	if c.in.rts != nil {
+	// A queue group reselect adds to the targets of the pass that started it.
+	if c.in.rts != nil && flags&pmrQueueReselect == 0 {
 		c.in.rts = c.in.rts[:0]
 	}
+
+	// Kept for a queue group reselect: it can be changed below.
+	odeliver := deliver
 
 	var rplyHasGWPrefix bool
 	creply := reply
@@ -5764,6 +5772,8 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 
 	// Declared here because of goto.
 	var queues [][]byte
+	// Whether a queue group was given to a route or leaf target.
+	var queueTargets bool
 
 	var leafOrigin string
 	switch c.kind {
@@ -6002,7 +6012,7 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 				didDeliver = true
 				// Clear rsub
 				rsub = nil
-				if flags&pmrCollectQueueNames != 0 {
+				if flags&(pmrCollectQueueNames|pmrQueueReselect) != 0 {
 					queues = append(queues, sub.queue)
 				}
 				break
@@ -6013,15 +6023,29 @@ func (c *client) processMsgResults(acc *Account, r *SublistResult, msg, deliver,
 			// We are here if we have selected a leaf or route as the destination,
 			// or if we tried to deliver to a local qsub but failed.
 			c.addSubToRouteTargets(rsub)
+			queueTargets = true
+			if flags&pmrQueueReselect != 0 {
+				queues = append(queues, rsub.queue)
+			}
 		}
 	}
 
 sendToRoutesOrLeafs:
 
 	// If no messages for routes or leafnodes return here.
-	if len(c.in.rts) == 0 {
+	// A queue group reselect leaves the sending to the pass that started it.
+	if len(c.in.rts) == 0 || flags&pmrQueueReselect != 0 {
 		updateStats()
 		return didDeliver, queues
+	}
+
+	if queueTargets && acc != nil {
+		if rdelivered, rqueues := c.reselectClosedQueueMembers(acc, msg, odeliver, subject, reply, flags); rdelivered {
+			didDeliver = true
+			if flags&pmrCollectQueueNames != 0 {
+				queues = append(queues, rqueues...)
+			}
+		}
 	}
 
 	// If we do have a deliver subject we need to do something with it.
@@ -6044,6 +6068,10 @@ sendToRoutesOrLeafs:
 		rt := &c.in.rts[i]
 		if (len(rt.qsubs) > 1 || (len(rt.sub.queue) == 0 && len(rt.qsubs) > 0)) &&
 			!filterRouteTargetDeny(subject, rt) {
+			continue
+		}
+		// A queue-only target whose members were all reselected elsewhere.
+		if len(rt.qsubs) == 0 && len(rt.sub.queue) > 0 {
 			continue
 		}
 		dc := rt.sub.client
@@ -6104,6 +6132,124 @@ sendToRoutesOrLeafs:
 	}
 	updateStats()
 	return didDeliver, queues
+}
+
+// reselectClosedQueueMembers handles the queue members of route and leaf targets that were closed
+// after the match: their connection may still deliver to a member that has left, or close before
+// it reads the message. Their queue groups are selected again, as is done for a local queue
+// subscriber that fails. New remote members join c.in.rts, so that each connection still gets a
+// single message and a plain subscriber is never sent the message twice. A closed member is
+// dropped from its target only if its group got another member. Returns whether the message was
+// delivered to a local member, and the queue groups that were selected again.
+func (c *client) reselectClosedQueueMembers(acc *Account, msg, deliver, subject, reply []byte, flags int) (bool, [][]byte) {
+	var closed [][]byte
+	for i := range c.in.rts {
+		for _, qsub := range c.in.rts[i].qsubs {
+			if qsub.isClosed() {
+				closed = append(closed, qsub.queue)
+			}
+		}
+	}
+	if len(closed) == 0 {
+		return false, nil
+	}
+	rr := queueGroupsForReselect(acc.sl, subject, closed)
+	if rr == nil {
+		return false, nil
+	}
+	delivered, reselected := c.processMsgResults(acc, rr, msg, deliver, subject, reply, flags|pmrQueueReselect)
+	if len(reselected) == 0 {
+		return delivered, nil
+	}
+	for i := range c.in.rts {
+		rt := &c.in.rts[i]
+		dropReselectedQSubs(rt, reselected)
+		// A queue-only target is sent with its first queue subscription.
+		if len(rt.sub.queue) > 0 && len(rt.qsubs) > 0 {
+			rt.sub = rt.qsubs[0]
+		}
+	}
+	return delivered, reselected
+}
+
+// dropReselectedQSubs removes from a route or leaf target its closed queue subscriptions whose
+// group was selected again.
+func dropReselectedQSubs(rt *routeTarget, reselected [][]byte) {
+	dropped := func(qsub *subscription) bool {
+		return qsub.isClosed() && slices.ContainsFunc(reselected, func(q []byte) bool { return bytes.Equal(q, qsub.queue) })
+	}
+	if !slices.ContainsFunc(rt.qsubs, dropped) {
+		return
+	}
+	qs := rt.qs[:0]
+	qsubs := rt.qsubs[:0]
+	for _, qsub := range rt.qsubs {
+		if dropped(qsub) {
+			continue
+		}
+		qs = append(qs, qsub.queue...)
+		qs = append(qs, ' ')
+		qsubs = append(qsubs, qsub)
+	}
+	rt.qs = qs
+	rt.qsubs = qsubs
+}
+
+// isClosedForDelivery returns true if a message can no longer be sent to the subscription
+// because it, or its connection, was closed, or its leafnode connection is half-closing.
+// Lock MUST NOT be held on entry.
+func isClosedForDelivery(sub *subscription) bool {
+	if sub.isClosed() {
+		return true
+	}
+	c := sub.client
+	if c == nil {
+		return true
+	}
+	// As in deliverMsg, internal subscriptions do not depend on a connection.
+	if sub.icb != nil || isInternalClient(c.kind) {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isClosed() || c.isLeafWriteClosed()
+}
+
+// queueGroupsForReselect returns the members of the named queue groups that match subject now,
+// without those that are closed, or nil if no member is left.
+func queueGroupsForReselect(sl *Sublist, subject []byte, queues [][]byte) *SublistResult {
+	r := sl.MatchBytes(subject)
+	var rr *SublistResult
+	for i, qsubs := range r.qsubs {
+		if len(qsubs) == 0 || !slices.ContainsFunc(queues, func(q []byte) bool { return bytes.Equal(q, qsubs[0].queue) }) {
+			continue
+		}
+		var nw int
+		if i < len(r.qwn) {
+			nw = r.qwn[i]
+		}
+		// The result can be shared through the sublist cache, so it is copied, not changed.
+		open := make([]*subscription, 0, len(qsubs))
+		var onw int
+		for j, sub := range qsubs {
+			if isClosedForDelivery(sub) {
+				continue
+			}
+			if j < nw {
+				onw++
+			}
+			open = append(open, sub)
+		}
+		if len(open) == 0 {
+			continue
+		}
+		if rr == nil {
+			rr = &SublistResult{}
+		}
+		rr.qsubs = append(rr.qsubs, open)
+		rr.qwn = append(rr.qwn, onw)
+	}
+	return rr
 }
 
 // Check and swap accounts on a client info header destined across a leafnode.

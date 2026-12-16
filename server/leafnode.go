@@ -3323,9 +3323,10 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 //     it processed the LS- arrives before the PONG that answers it;
 //   - on that PONG, writes what is already queued, half-closes and keeps reading until the other side closes it.
 //     A message that the other side matched just before it processed the LS-, but queued after that PONG, still
-//     arrives if the other side queued it before it read the end of the stream. The connection is closed with the given reason when the
-//     other side closes it, or after the longer of leafNodeHalfCloseWait and 4 RTTs. A websocket connection, which
-//     cannot be half-closed, is closed on the PONG.
+//     arrives if the other side queued it before it read the end of the stream. A queue message that the other side
+//     could no longer write to it goes to another member of its queue group there, if that server supports it. The
+//     connection is closed with the given reason when the other side closes it, or after the longer of
+//     leafNodeHalfCloseWait and 4 RTTs. A websocket connection, which cannot be half-closed, is closed on the PONG.
 //
 // A solicited connection does not reconnect after it drains. The wait for the PONG is bounded by the ping settings
 // of both sides: a connection whose PINGs go unanswered is closed as stale. A shutdown closes a draining connection
@@ -3363,8 +3364,8 @@ func (c *client) drainLeafNode(reason ClosedState) <-chan struct{} {
 	}
 	c.mu.Unlock()
 
-	// As if the other side had sent LS- for each of them. A sender that matched one of them just before still
-	// delivers to it: leafnode deliveries do not check whether the subscription is closed.
+	// As if the other side had sent LS- for each of them. A queue message matched to one of them before, but
+	// sent after this, goes to another member of its queue group.
 	acc.sl.RemoveBatch(subs)
 	for _, sub := range subs {
 		c.unsubscribe(acc, sub, true, false)

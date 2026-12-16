@@ -15682,9 +15682,7 @@ func TestLeafNodeRemoteDrainOnReload(t *testing.T) {
 			sentIn, sentOut := pubIn.stop(t), pubOut.stop(t)
 
 			inPlain.check(t, "in plain", sentIn, true, false)
-			// HUB1 drops a queue message it matched to the leafnode's queue subscription just before it processed the
-			// LS- for it, as for any queue subscriber that leaves: only duplicates are checked in that direction.
-			inQueue.check(t, "in queue", sentIn, false, true)
+			inQueue.check(t, "in queue", sentIn, true, true)
 			outPlain.check(t, "out plain", sentOut, true, false)
 			outQueue.check(t, "out queue", sentOut, true, true)
 		})
@@ -15844,10 +15842,8 @@ func TestLeafNodeDrainOnHubLameDuckMode(t *testing.T) {
 	})
 	inPlain.check(t, "in plain", sentIn, true, false)
 	outPlain.check(t, "out plain", sentOut, true, false)
-	// A queue message that a server matched to a member reached through HUB1, just before it processed the
-	// withdrawal of that interest, is dropped as for any queue subscriber that leaves: only duplicates are checked.
-	inQueue.check(t, "in queue", sentIn, false, true)
-	outQueue.check(t, "out queue", sentOut, false, true)
+	inQueue.check(t, "in queue", sentIn, true, true)
+	outQueue.check(t, "out queue", sentOut, true, true)
 }
 
 func TestLeafNodeDrainOnLeafLameDuckMode(t *testing.T) {
@@ -16039,6 +16035,128 @@ func TestLeafNodeDrainWithoutPong(t *testing.T) {
 				}
 				return nil
 			})
+		})
+	}
+}
+
+func TestLeafNodeQueueMsgReselectedWhenMemberClosedAfterMatch(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		fromLeaf bool
+	}{
+		{"hub to leaf", false},
+		{"leaf to hub", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hubTmpl := `
+				server_name: "%s"
+				listen: "127.0.0.1:-1"
+				leafnodes { listen: "127.0.0.1:-1", no_advertise: true }
+				cluster {
+					name: "HUB"
+					listen: "127.0.0.1:-1"
+					%s
+				}
+			`
+			hub1, ohub1 := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, hubTmpl, "HUB1", _EMPTY_)))
+			defer hub1.Shutdown()
+			hub2, ohub2 := RunServerWithConfig(createConfFile(t, fmt.Appendf(nil, hubTmpl, "HUB2",
+				fmt.Sprintf("routes: [\"nats://127.0.0.1:%d\"]", ohub1.Cluster.Port))))
+			defer hub2.Shutdown()
+			checkClusterFormed(t, hub1, hub2)
+
+			leafTmpl := `
+				server_name: "LEAF"
+				listen: "127.0.0.1:-1"
+				leafnodes {
+					reconnect_interval: "50ms"
+					remotes: [ %s ]
+				}
+			`
+			remote1 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub1.LeafNode.Port)
+			remote2 := fmt.Sprintf(`{ url: "nats://127.0.0.1:%d" }`, ohub2.LeafNode.Port)
+			leafConf := createConfFile(t, fmt.Appendf(nil, leafTmpl, remote1))
+			leaf, _ := RunServerWithConfig(leafConf)
+			defer leaf.Shutdown()
+			checkLeafNodeConnected(t, hub1)
+
+			// The queue subscriber and the sender are on either side of the connection between LEAF and HUB1.
+			sender, subscriber := hub1, leaf
+			if test.fromLeaf {
+				sender, subscriber = leaf, hub1
+			}
+			nc := natsConnect(t, subscriber.ClientURL())
+			defer nc.Close()
+			qsub := natsQueueSubSync(t, nc, "foo", "q")
+			natsFlush(t, nc)
+			checkSubInterest(t, sender, globalAccountName, "foo", time.Second)
+
+			acc := sender.globalAccount()
+			// A plain subscriber reached through the route that the queue message is reselected to must still get
+			// a single copy. Its interest and the queue member's share one route connection of the account's pool.
+			var plain *nats.Subscription
+			if !test.fromLeaf {
+				ncHub2 := natsConnect(t, hub2.ClientURL())
+				defer ncHub2.Close()
+				plain = natsSubSync(t, ncHub2, "foo")
+				natsFlush(t, ncHub2)
+				checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+					if n := len(acc.sl.Match("foo").psubs); n != 1 {
+						return fmt.Errorf("expected HUB2's plain interest, got %d plain subscriptions", n)
+					}
+					return nil
+				})
+			}
+			countMembers := func() int {
+				var n int
+				for _, qsubs := range acc.sl.Match("foo").qsubs {
+					n += len(qsubs)
+				}
+				return n
+			}
+			// Stands in for a match that races with the removal: made while the only member was reached through the
+			// connection between LEAF and HUB1, delivered after that connection is gone.
+			stale := acc.sl.Match("foo")
+			require_Len(t, len(stale.qsubs), 1)
+			require_Len(t, len(stale.qsubs[0]), 1)
+			member := stale.qsubs[0][0]
+			require_Equal(t, member.client.kind, LEAF)
+
+			// Make before break: a second remote to HUB2, then the remote to HUB1 is removed.
+			reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote1+", "+remote2))
+			checkLeafNodeConnectedCount(t, leaf, 2)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				if n := countMembers(); n != 2 {
+					return fmt.Errorf("expected the member to be reachable through HUB2 too, got %d members", n)
+				}
+				return nil
+			})
+			reloadUpdateConfig(t, leaf, leafConf, fmt.Sprintf(leafTmpl, remote2))
+			checkLeafNodeConnectedCount(t, hub1, 0)
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				if !member.isClosed() {
+					return fmt.Errorf("member reached through HUB1 not closed yet")
+				}
+				return nil
+			})
+
+			// The sender delivers what it matched before the remote was removed.
+			pub := &client{srv: sender, kind: CLIENT, acc: acc}
+			pub.initClient()
+			pub.pa = pubArg{subject: []byte("foo"), hdr: -1, size: 2, szb: []byte("2")}
+			pub.processMsgResults(acc, stale, []byte("ok\r\n"), nil, pub.pa.subject, nil, pmrNoFlag)
+			pub.flushClients(0)
+
+			msg := natsNexMsg(t, qsub, 2*time.Second)
+			require_Equal(t, string(msg.Data), "ok")
+			_, err := qsub.NextMsg(100 * time.Millisecond)
+			require_Error(t, err, nats.ErrTimeout)
+			if plain != nil {
+				msg = natsNexMsg(t, plain, 2*time.Second)
+				require_Equal(t, string(msg.Data), "ok")
+				_, err = plain.NextMsg(100 * time.Millisecond)
+				require_Error(t, err, nats.ErrTimeout)
+			}
 		})
 	}
 }
