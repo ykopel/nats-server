@@ -1449,7 +1449,7 @@ func (c *client) writeLoop() {
 		c.mu.Lock()
 		if closed = c.isClosed(); !closed {
 			owtf := c.out.fsp > 0 && c.out.pb < maxBufSize && c.out.fsp < maxFlushPending
-			if waitOk && (c.out.pb == 0 || owtf) {
+			if waitOk && (c.out.pb == 0 || owtf) && !c.isLeafHalfClosePending() {
 				c.out.sg.Wait()
 				// Check that connection has not been closed while lock was released
 				// in the conditional wait.
@@ -1797,6 +1797,7 @@ func (c *client) flushOutbound() bool {
 	}
 	c.flags.set(flushOutbound)
 	defer func() {
+		c.closeLeafWriteIfDrained()
 		// Check flushAndClose() for explanation on why we do this.
 		if c.isClosed() {
 			for i := range c.out.wnb {
@@ -1808,7 +1809,7 @@ func (c *client) flushOutbound() bool {
 	}()
 
 	// Check for nothing to do.
-	if c.nc == nil || c.srv == nil || c.out.pb == 0 {
+	if c.nc == nil || c.srv == nil || c.out.pb == 0 || c.dropLeafOutboundIfWriteClosed() {
 		return true // true because no need to queue a signal.
 	}
 
@@ -2859,7 +2860,7 @@ func (c *client) sendOK() {
 func (c *client) processPing() {
 	c.mu.Lock()
 
-	if c.isClosed() {
+	if c.isClosed() || c.isLeafWriteClosed() {
 		c.mu.Unlock()
 		return
 	}
@@ -2952,7 +2953,7 @@ func (c *client) processPong() {
 	}
 	c.mu.Unlock()
 	if drained {
-		c.closeConnection(drainReason)
+		c.endLeafNodeDrain(drainReason)
 		return
 	}
 	if reorderGWs {
@@ -4120,7 +4121,7 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 	}
 
 	// Check for closed connection
-	if client.isClosed() {
+	if client.isClosed() || client.isLeafHalfClosed() {
 		mt.addEgressEvent(client, sub, errMsgTraceClientClosed)
 		client.mu.Unlock()
 		return false
@@ -6565,6 +6566,13 @@ func (c *client) closeConnection(reason ClosedState) {
 	if c.flags.isSet(closeConnection) {
 		c.mu.Unlock()
 		return
+	}
+	if c.isLeafWriteClosed() {
+		c.leaf.halfCloseTimer.Stop()
+		// The other side closing a drained connection ends the drain.
+		if reason == ClientClosed {
+			reason = c.leaf.drainReason
+		}
 	}
 	// Note that we may have markConnAsClosed() invoked before closeConnection(),
 	// so don't set this to 1, instead bump the count.

@@ -68,6 +68,9 @@ const (
 	leafNodeMinVersionReconnectDelay = 5 * time.Second
 )
 
+// Shortest time a drained leafnode connection stays half-closed before it is closed.
+var leafNodeHalfCloseWait = 2 * time.Second
+
 type leaf struct {
 	// We have any auth stuff here for solicited connections.
 	remote *leafNodeCfg
@@ -110,6 +113,13 @@ type leaf struct {
 	drainDone chan struct{}
 	// PINGs sent and not answered yet.
 	pingsOut int
+	// Set once the other side has answered the drain's PING: the connection half-closes once what
+	// is queued has been written.
+	closeWrite bool
+	// Set once the connection is half-closed: anything queued after that is dropped.
+	writeClosed bool
+	// Closes a half-closed connection that the other side does not close.
+	halfCloseTimer *time.Timer
 	// PONGs still owed up to and including the one that answers the drain's PING. PONGs answer PINGs in order, so
 	// the drain is over when this count is back to zero; PINGs sent after the drain's do not delay it.
 	drainPongs int
@@ -3309,13 +3319,17 @@ func (c *client) processLeafSub(argo []byte) (err error) {
 //   - removes the other side's subscriptions, and the interest they gave routes, gateways and other leafnode
 //     connections, so this server no longer sends new messages on it;
 //   - sends LS- for every subscription it advertised, queue subscriptions included, after what is already queued;
-//   - sends a PING, keeps reading, and is closed with the given reason on the PONG that answers it. The other side
-//     processes its input in order, so every message it sent before it processed the LS- arrives before that PONG.
-//     A message that the other side matched just before it processed the LS-, but wrote after that PONG, is lost
-//     on this connection, as for any subscription that goes away.
+//   - sends a PING and keeps reading. The other side processes its input in order, so every message it sent before
+//     it processed the LS- arrives before the PONG that answers it;
+//   - on that PONG, writes what is already queued, half-closes and keeps reading until the other side closes it.
+//     A message that the other side matched just before it processed the LS-, but queued after that PONG, still
+//     arrives if the other side queued it before it read the end of the stream. The connection is closed with the given reason when the
+//     other side closes it, or after the longer of leafNodeHalfCloseWait and 4 RTTs. A websocket connection, which
+//     cannot be half-closed, is closed on the PONG.
 //
-// A solicited connection does not reconnect after it drains. The wait is bounded by the ping settings of both
-// sides: a connection whose PINGs go unanswered is closed as stale. A shutdown closes a draining connection at once.
+// A solicited connection does not reconnect after it drains. The wait for the PONG is bounded by the ping settings
+// of both sides: a connection whose PINGs go unanswered is closed as stale. A shutdown closes a draining connection
+// at once.
 // A connection that has not finished its handshake (no interest exchanged yet) is closed at once.
 //
 // Returns a channel that is closed once the connection is closed, or nil if it is already closed.
@@ -3374,6 +3388,78 @@ func (c *client) drainLeafNode(reason ClosedState) <-chan struct{} {
 	c.Noticef("Draining leafnode connection: closing it on the PONG of its last PING")
 	c.mu.Unlock()
 	return done
+}
+
+// endLeafNodeDrain ends a drain once the other side has answered its PING. The connection writes
+// what it has queued, half-closes, and keeps reading until the other side closes it: a message
+// that the other side matched before it processed the LS-, but sent after that PONG, still
+// arrives. The other side flushes what it has queued when it reads the end of the stream. A
+// connection that cannot be half-closed is closed at once, and one that the other side does not
+// close is closed after leafNodeHalfCloseWait or 4 RTTs, whichever is longer.
+func (c *client) endLeafNodeDrain(reason ClosedState) {
+	c.mu.Lock()
+	_, ok := c.nc.(interface{ CloseWrite() error })
+	if !ok || c.isWebsocket() || c.isClosed() {
+		c.mu.Unlock()
+		c.closeConnection(reason)
+		return
+	}
+	c.leaf.closeWrite = true
+	wait := max(leafNodeHalfCloseWait, 4*c.rtt)
+	c.leaf.halfCloseTimer = time.AfterFunc(wait, func() { c.closeConnection(reason) })
+	c.flushSignal()
+	c.mu.Unlock()
+}
+
+// closeLeafWriteIfDrained half-closes a drained leafnode connection once everything queued
+// before the drain ended has been written. Lock held on entry and on return; it is released
+// around the CloseWrite call.
+func (c *client) closeLeafWriteIfDrained() {
+	if c.kind != LEAF || c.leaf == nil || !c.leaf.closeWrite || c.leaf.writeClosed || c.out.pb > 0 || c.nc == nil || c.isClosed() {
+		return
+	}
+	c.leaf.writeClosed = true
+	cw := c.nc.(interface{ CloseWrite() error })
+	c.mu.Unlock()
+	err := cw.CloseWrite()
+	c.mu.Lock()
+	if err != nil {
+		c.markConnAsClosed(c.leaf.drainReason)
+	}
+}
+
+// dropLeafOutboundIfWriteClosed drops what was queued on a half-closed leafnode connection, such
+// as a heartbeat PING, and returns true if it did. Lock held on entry.
+func (c *client) dropLeafOutboundIfWriteClosed() bool {
+	if c.kind != LEAF || c.leaf == nil || !c.leaf.writeClosed {
+		return false
+	}
+	for _, b := range c.out.nb {
+		nbPoolPut(b)
+	}
+	for _, b := range c.out.wnb {
+		nbPoolPut(b)
+	}
+	c.out.nb, c.out.wnb, c.out.pb = nil, nil, 0
+	return true
+}
+
+// isLeafWriteClosed returns true for a drained leafnode connection that is half-closing or
+// half-closed. Lock held on entry.
+func (c *client) isLeafWriteClosed() bool {
+	return c.kind == LEAF && c.leaf != nil && c.leaf.closeWrite
+}
+
+// isLeafHalfClosePending returns true for a drained leafnode connection that has yet to
+// half-close. Lock held on entry.
+func (c *client) isLeafHalfClosePending() bool {
+	return c.isLeafWriteClosed() && !c.leaf.writeClosed
+}
+
+// isLeafHalfClosed returns true for a drained leafnode connection that was half-closed.
+// Lock held on entry.
+func (c *client) isLeafHalfClosed() bool {
+	return c.kind == LEAF && c.leaf != nil && c.leaf.writeClosed
 }
 
 // If the leafnode is a solicited, set the connect delay based on default
